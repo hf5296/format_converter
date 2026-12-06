@@ -1,76 +1,97 @@
 """
 Format Converter - FastAPI Application
-A self-hosted file format converter with a beautiful UI
+Self-hosted file format converter designed for Raspberry Pi 5.
 """
 
+from contextlib import asynccontextmanager
 from pathlib import Path
+
 from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
-from .routes.convert import router as convert_router
+from .config import APP_VERSION, TEMP_DIR
+from .routes.convert import cleanup_path, router as convert_router
+from .services.document_converter import check_libreoffice_available
+from .services.media_converter import check_ffmpeg_available
+from .services.pdf_converter import check_pdftoppm_available
 
-# Application metadata
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Initialize temp storage, purge stale leftovers, and warm engine checks once."""
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    for entry in TEMP_DIR.iterdir():
+        cleanup_path(entry)
+
+    # Warm cached availability checks at startup
+    check_ffmpeg_available()
+    check_libreoffice_available()
+    check_pdftoppm_available()
+    yield
+
+
 app = FastAPI(
     title="Format Converter",
-    description="A self-hosted file format converter with one-click presets",
-    version="1.0.0"
+    description="Self-hosted audio, image, document, video, and PDF converter",
+    version=APP_VERSION,
+    lifespan=lifespan,
 )
 
-# CORS middleware for development
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-Output-Filename",
+        "X-Original-Size",
+        "X-Output-Size",
+        "X-Converted-Count",
+        "X-Failed-Count",
+        "X-Remaining-Conversions",
+    ],
 )
 
-# Include API routes
 app.include_router(convert_router)
 
-# Determine frontend path
-# Check multiple locations for flexibility between dev and production
 FRONTEND_DIR = None
-possible_paths = [
-    Path("/app/frontend"),  # Docker container
-    Path(__file__).parent.parent.parent / "frontend",  # Local dev (backend/app/main.py -> frontend)
-    Path(__file__).parent.parent / "frontend",  # Alternative structure
-]
-
-for path in possible_paths:
-    if path.exists() and (path / "index.html").exists():
-        FRONTEND_DIR = path
+for candidate in (
+    Path("/app/frontend"),
+    Path(__file__).parent.parent.parent / "frontend",
+    Path(__file__).parent.parent / "frontend",
+):
+    if candidate.exists() and (candidate / "index.html").exists():
+        FRONTEND_DIR = candidate
         break
 
-
-# Mount static files if frontend directory exists
 if FRONTEND_DIR and FRONTEND_DIR.exists():
-    # Mount CSS and JS directories
     if (FRONTEND_DIR / "css").exists():
         app.mount("/css", StaticFiles(directory=FRONTEND_DIR / "css"), name="css")
     if (FRONTEND_DIR / "js").exists():
         app.mount("/js", StaticFiles(directory=FRONTEND_DIR / "js"), name="js")
-    
+
     @app.get("/")
     async def serve_frontend():
-        """Serve the frontend index.html."""
         return FileResponse(FRONTEND_DIR / "index.html")
 
 
 @app.get("/api")
 async def api_root():
-    """API root endpoint with documentation links."""
     return {
         "message": "Format Converter API",
-        "version": "1.0.0",
+        "version": APP_VERSION,
         "docs": "/docs",
         "endpoints": {
             "presets": "/api/presets",
             "formats": "/api/formats",
             "convert": "/api/convert",
             "batch_convert": "/api/batch-convert",
-            "health": "/api/health"
-        }
+            "merge_pdf": "/api/merge-pdf",
+            "limits": "/api/limits",
+            "health": "/api/health",
+        },
     }
